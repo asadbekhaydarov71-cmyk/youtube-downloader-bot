@@ -1,94 +1,223 @@
-import os
 import asyncio
-from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import CommandStart
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+
 import yt_dlp
 from aiohttp import web
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+logging.basicConfig(level=logging.INFO)
 
-bot = Bot(token=BOT_TOKEN)
+TOKEN = os.environ["BOT_TOKEN"]
+PORT = int(os.environ.get("PORT", "8080"))
+COOKIES = os.environ.get("COOKIES_FILE")  # ixtiyoriy
+ALLOWED = {
+    int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x
+}
+MAX_BYTES = 49 * 1024 * 1024
+VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv"}
+URL_RE = re.compile(r"https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/\S+", re.IGNORECASE)
+POT_HOME = os.environ.get("POT_HOME", "/root/bgutil-ytdlp-pot-provider/server")
+
+bot = Bot(TOKEN)
 dp = Dispatcher()
+sem = asyncio.Semaphore(1)  # tekin xizmatda xotira kam: bittadan
+PENDING: dict[str, str] = {}
 
-# Render Web Service faolligini ushlab turuvchi veb-server
-async def handle(request):
-    return web.Response(text="YouTube Downloader Bot ishlamoqda!")
 
-async def start_web_server():
-    app = web.Application()
-    app.router.add_get('/', handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = int(os.getenv("PORT", 8080))
-    site = web.TCPSite(runner, '0.0.0.0', port)
-    await site.start()
+def allowed(user_id: int) -> bool:
+    return not ALLOWED or user_id in ALLOWED
 
-def download_youtube_video(url: str, output_path: str):
-    ydl_opts = {
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-        'outtmpl': output_path,
-        'quiet': True,
-        'no_warnings': True,
-        'nocheckcertificate': True,
-        'geo_bypass': True,
-        # YouTube IP blokirovkalarini aylanib o'tish
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios', 'mweb', 'web_embedded'],
-                'skip': ['hls', 'dash']
-            }
-        },
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'
-        }
+
+def base_opts(folder: str) -> dict:
+    opts = {
+        "outtmpl": str(Path(folder) / "%(id)s.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 3,
+        # PO Token provider (bgutil) skript rejimi
+        "extractor_args": {"youtubepot-bgutilscript": {"server_home": [POT_HOME]}},
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
-    return output_path
+    if COOKIES and os.path.exists(COOKIES):
+        opts["cookiefile"] = COOKIES
+    return opts
 
-@dp.message(CommandStart())
-async def start_cmd(message: types.Message):
-    await message.answer(
-        "👋 **Assalomu alaykum!**\n\n"
-        "Menga **YouTube** video yoki **Shorts** havolasini yuboring, men uni sizga yuklab beraman! 🎬",
-        parse_mode="Markdown"
+
+def dl_video(url: str, folder: str, height: int) -> list[Path]:
+    opts = base_opts(folder)
+    opts["format"] = (
+        f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
+        f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
+    )
+    opts["merge_output_format"] = "mp4"
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+    return [p for p in sorted(Path(folder).iterdir()) if p.suffix.lower() in VIDEO_EXT]
+
+
+def dl_audio(url: str, folder: str) -> list[Path]:
+    opts = base_opts(folder)
+    opts["format"] = "bestaudio/best"
+    opts["postprocessors"] = [
+        {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
+    ]
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+    return [p for p in sorted(Path(folder).iterdir()) if p.suffix.lower() == ".mp3"]
+
+
+def probe_video(path: Path) -> dict:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height:format=duration",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        data = json.loads(out.stdout or "{}")
+        stream = (data.get("streams") or [{}])[0]
+        return {
+            "width": stream.get("width"),
+            "height": stream.get("height"),
+            "duration": int(float((data.get("format") or {}).get("duration") or 0)),
+        }
+    except Exception:
+        return {}
+
+
+def make_thumb(path: Path) -> Path | None:
+    thumb = path.with_suffix(".jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(path), "-ss", "0", "-vframes", "1",
+             "-vf", "scale=320:-2", str(thumb)],
+            capture_output=True, timeout=30,
+        )
+        return thumb if thumb.exists() else None
+    except Exception:
+        return None
+
+
+def keyboard(key: str) -> InlineKeyboardMarkup:
+    def b(text, choice):
+        return InlineKeyboardButton(text=text, callback_data=f"y:{key}:{choice}")
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [b("240p", "240"), b("360p", "360"), b("480p", "480")],
+            [b("🎵 MP3", "mp3")],
+        ]
     )
 
-@dp.message(F.text.startswith("http"))
-async def handle_link(message: types.Message):
-    url = message.text.strip()
-    
-    if not any(domain in url.lower() for domain in ["youtube.com", "youtu.be"]):
-        await message.answer("⚠️ Iltimos, faqat **YouTube** yoki **YouTube Shorts** havolasini yuboring.")
-        return
 
-    status_msg = await message.answer("⏳ YouTube'dan video yuklanmoqda...")
-    file_path = f"yt_{message.from_user.id}.mp4"
-    
+@dp.message(CommandStart())
+async def start(m: Message):
+    await m.answer("Salom! 👋 YouTube havolasini yuboring, keyin sifatni tanlang.")
+
+
+@dp.message(Command("id"))
+async def my_id(m: Message):
+    await m.answer(f"Sizning Telegram ID: {m.from_user.id}")
+
+
+@dp.message(F.text.regexp(URL_RE))
+async def handle_link(m: Message):
+    if not allowed(m.from_user.id):
+        await m.answer("Bu bot shaxsiy foydalanish uchun.")
+        return
+    key = uuid.uuid4().hex[:8]
+    if len(PENDING) > 200:
+        PENDING.pop(next(iter(PENDING)))
+    PENDING[key] = URL_RE.search(m.text).group(0)
+    await m.answer("Nimani yuklaymiz?", reply_markup=keyboard(key))
+
+
+@dp.callback_query(F.data.startswith("y:"))
+async def on_choice(cb: CallbackQuery):
+    if not allowed(cb.from_user.id):
+        await cb.answer()
+        return
+    _, key, choice = cb.data.split(":")
+    url = PENDING.get(key)
+    if not url:
+        await cb.answer("Havola eskirgan, qayta yuboring.", show_alert=True)
+        return
+    await cb.answer()
+    msg = cb.message
+    await msg.edit_text("⏳ Yuklanmoqda... (YouTube sekinroq bo'lishi mumkin)")
+    folder = tempfile.mkdtemp(prefix="yt_")
     try:
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, download_youtube_video, url, file_path)
-        
-        await status_msg.edit_text("📤 Telegram'ga yuborilmoqda...")
-        
-        video_file = types.FSInputFile(file_path)
-        await message.answer_video(
-            video=video_file,
-            caption="✅ **Videongiz tayyor!**",
-            parse_mode="Markdown"
-        )
-        await status_msg.delete()
+        async with sem:
+            if choice == "mp3":
+                files = await asyncio.to_thread(dl_audio, url, folder)
+            else:
+                files = await asyncio.to_thread(dl_video, url, folder, int(choice))
+        if not files:
+            await msg.answer("❌ Fayl topilmadi.")
+            return
+        f = files[0]
+        if f.stat().st_size > MAX_BYTES:
+            await msg.answer("⚠️ Fayl 50 MB dan katta. Pastroq sifatni tanlang.")
+            return
+        if choice == "mp3":
+            await msg.answer_audio(FSInputFile(f))
+        else:
+            info = await asyncio.to_thread(probe_video, f)
+            thumb = await asyncio.to_thread(make_thumb, f)
+            await msg.answer_video(
+                FSInputFile(f),
+                supports_streaming=True,
+                duration=info.get("duration") or None,
+                width=info.get("width"),
+                height=info.get("height"),
+                thumbnail=FSInputFile(thumb) if thumb else None,
+            )
     except Exception as e:
-        await status_msg.edit_text("❌ Videoni yuklab bo'lmadi. Havolani tekshirib qayta yuboring.")
-        print(f"Xato: {e}")
+        logging.exception("Xato: %s", url)
+        await msg.answer(f"❌ Bajarib bo'lmadi.\n\n{str(e)[:400]}")
     finally:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
+
+@dp.message(F.text)
+async def other(m: Message):
+    await m.answer("Iltimos, YouTube havolasini yuboring.")
+
+
+async def start_web():
+    app = web.Application()
+    app.router.add_get("/", lambda request: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
 
 async def main():
-    print("YouTube Bot ishga tushdi...")
-    await start_web_server()
+    await start_web()
+    await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
