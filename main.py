@@ -60,6 +60,42 @@ def base_opts(folder: str) -> dict:
     return opts
 
 
+class Collector:
+    """yt-dlp ogohlantirish va xatolarini yig'adi (botda ko'rsatish uchun)."""
+
+    KEYS = re.compile(r"(?i)po.?token|pot|bgutil|runtime|deno|node|plugin|challenge|client|player")
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def debug(self, msg):
+        if self.KEYS.search(msg):
+            self.lines.append(msg[:220])
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        self.lines.append(msg[:220])
+
+    def error(self, msg):
+        self.lines.append(msg[:220])
+
+    def report(self, limit: int = 14) -> str:
+        return "\n".join(self.lines[-limit:])
+
+
+def run_ydl(opts: dict, url: str):
+    col = Collector()
+    opts["logger"] = col
+    opts["verbose"] = True
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except Exception as e:
+        raise RuntimeError(f"{str(e)[:300]}\n\n--- log ---\n{col.report()}") from e
+
+
 def dl_video(url: str, folder: str, height: int) -> list[Path]:
     opts = base_opts(folder)
     opts["format"] = (
@@ -67,8 +103,7 @@ def dl_video(url: str, folder: str, height: int) -> list[Path]:
         f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
     )
     opts["merge_output_format"] = "mp4"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    run_ydl(opts, url)
     return [p for p in sorted(Path(folder).iterdir()) if p.suffix.lower() in VIDEO_EXT]
 
 
@@ -78,8 +113,7 @@ def dl_audio(url: str, folder: str) -> list[Path]:
     opts["postprocessors"] = [
         {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
     ]
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    run_ydl(opts, url)
     return [p for p in sorted(Path(folder).iterdir()) if p.suffix.lower() == ".mp3"]
 
 
@@ -191,7 +225,7 @@ async def on_choice(cb: CallbackQuery):
             )
     except Exception as e:
         logging.exception("Xato: %s", url)
-        await msg.answer(f"❌ Bajarib bo'lmadi.\n\n{str(e)[:400]}")
+        await msg.answer(f"❌ Bajarib bo'lmadi.\n\n{str(e)[:1800]}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         try:
