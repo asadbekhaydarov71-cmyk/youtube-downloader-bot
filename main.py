@@ -1,169 +1,90 @@
 import asyncio
-import json
+import io
 import logging
 import os
-import re
-import shutil
-import subprocess
-import tempfile
-import uuid
-from pathlib import Path
 
-import yt_dlp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    CallbackQuery,
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from aiogram.types import Message
+from google import genai
+from google.genai import types
 
 logging.basicConfig(level=logging.INFO)
 
-TOKEN = os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.environ.get("PORT", "8080"))
-COOKIES = os.environ.get("COOKIES_FILE")  # ixtiyoriy
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")  # ishlamasa: gemini-2.5-flash
+# Faqat o'zingiz uchun: Telegram ID(lar), vergul bilan. BO'SH BO'LSA BOT HECH KIMGA JAVOB BERMAYDI
+# (aks holda boshqalar sizning bepul limitingizni tugatib qo'yadi).
 ALLOWED = {
     int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x
 }
-MAX_BYTES = 49 * 1024 * 1024
-VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv"}
-URL_RE = re.compile(r"https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/\S+", re.IGNORECASE)
-POT_HOME = os.environ.get("POT_HOME", "/root/bgutil-ytdlp-pot-provider/server")
+SYSTEM = (
+    "Siz Telegram'dagi foydali yordamchisiz. Foydalanuvchi qaysi tilda yozsa, shu tilda "
+    "aniq va qisqa javob bering. Telegram oddiy matn ko'rsatadi, shuning uchun Markdown "
+    "belgilaridan (**, #, ```) kam foydalaning."
+)
 
-bot = Bot(TOKEN)
+bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
-sem = asyncio.Semaphore(1)  # tekin xizmatda xotira kam: bittadan
-PENDING: dict[str, str] = {}
+client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+HISTORY: dict[int, list[types.Content]] = {}
+MAX_TURNS = 20  # oxirgi 20 ta xabar saqlanadi
 
 
-def allowed(user_id: int) -> bool:
-    return not ALLOWED or user_id in ALLOWED
+def text_content(role: str, text: str) -> types.Content:
+    return types.Content(role=role, parts=[types.Part.from_text(text=text)])
 
 
-def base_opts(folder: str) -> dict:
-    opts = {
-        "outtmpl": str(Path(folder) / "%(id)s.%(ext)s"),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "socket_timeout": 30,
-        "retries": 3,
-        # PO Token provider (bgutil) skript rejimi
-        "extractor_args": {"youtubepot-bgutilscript": {"server_home": [POT_HOME]}},
-    }
-    if COOKIES and os.path.exists(COOKIES):
-        opts["cookiefile"] = COOKIES
-    return opts
-
-
-class Collector:
-    """yt-dlp ogohlantirish va xatolarini yig'adi (botda ko'rsatish uchun)."""
-
-    KEYS = re.compile(r"(?i)po.?token|pot|bgutil|runtime|deno|node|plugin|challenge|client|player")
-
-    def __init__(self):
-        self.lines: list[str] = []
-
-    def debug(self, msg):
-        if self.KEYS.search(msg):
-            self.lines.append(msg[:220])
-
-    def info(self, msg):
-        pass
-
-    def warning(self, msg):
-        self.lines.append(msg[:220])
-
-    def error(self, msg):
-        self.lines.append(msg[:220])
-
-    def report(self, limit: int = 14) -> str:
-        return "\n".join(self.lines[-limit:])
-
-
-def run_ydl(opts: dict, url: str):
-    col = Collector()
-    opts["logger"] = col
-    opts["verbose"] = True
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
-    except Exception as e:
-        raise RuntimeError(f"{str(e)[:300]}\n\n--- log ---\n{col.report()}") from e
-
-
-def dl_video(url: str, folder: str, height: int) -> list[Path]:
-    opts = base_opts(folder)
-    opts["format"] = (
-        f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
-        f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
+async def ask_gemini(chat_id: int, parts: list, user_text: str) -> str:
+    hist = HISTORY.setdefault(chat_id, [])
+    contents = hist + [types.Content(role="user", parts=parts)]
+    resp = await client.aio.models.generate_content(
+        model=MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(system_instruction=SYSTEM),
     )
-    opts["merge_output_format"] = "mp4"
-    run_ydl(opts, url)
-    return [p for p in sorted(Path(folder).iterdir()) if p.suffix.lower() in VIDEO_EXT]
+    text = (resp.text or "").strip()
+    if not text:
+        return "(Javob bo'sh keldi. Savolni boshqacha yozib ko'ring.)"
+    # tarixga faqat matn qo'shamiz (rasm o'rniga izoh)
+    hist += [text_content("user", user_text), text_content("model", text)]
+    del hist[:-MAX_TURNS]
+    while hist and hist[0].role != "user":
+        hist.pop(0)
+    return text
 
 
-def dl_audio(url: str, folder: str) -> list[Path]:
-    opts = base_opts(folder)
-    opts["format"] = "bestaudio/best"
-    opts["postprocessors"] = [
-        {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
-    ]
-    run_ydl(opts, url)
-    return [p for p in sorted(Path(folder).iterdir()) if p.suffix.lower() == ".mp3"]
+async def reply_long(m: Message, text: str):
+    for i in range(0, len(text), 4000):
+        await m.answer(text[i : i + 4000])
 
 
-def probe_video(path: Path) -> dict:
-    try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=width,height:format=duration",
-             "-of", "json", str(path)],
-            capture_output=True, text=True, timeout=30,
+async def guard(m: Message) -> bool:
+    if not ALLOWED:
+        await m.answer(
+            f"Bot hali sozlanmagan. Sizning Telegram ID: {m.from_user.id}\n"
+            "Render'da ALLOWED_USERS o'zgaruvchisiga shu ID ni yozing."
         )
-        data = json.loads(out.stdout or "{}")
-        stream = (data.get("streams") or [{}])[0]
-        return {
-            "width": stream.get("width"),
-            "height": stream.get("height"),
-            "duration": int(float((data.get("format") or {}).get("duration") or 0)),
-        }
-    except Exception:
-        return {}
-
-
-def make_thumb(path: Path) -> Path | None:
-    thumb = path.with_suffix(".jpg")
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(path), "-ss", "0", "-vframes", "1",
-             "-vf", "scale=320:-2", str(thumb)],
-            capture_output=True, timeout=30,
-        )
-        return thumb if thumb.exists() else None
-    except Exception:
-        return None
-
-
-def keyboard(key: str) -> InlineKeyboardMarkup:
-    def b(text, choice):
-        return InlineKeyboardButton(text=text, callback_data=f"y:{key}:{choice}")
-
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [b("240p", "240"), b("360p", "360"), b("480p", "480")],
-            [b("🎵 MP3", "mp3")],
-        ]
-    )
+        return False
+    if m.from_user.id not in ALLOWED:
+        await m.answer("Bu bot shaxsiy foydalanish uchun.")
+        return False
+    return True
 
 
 @dp.message(CommandStart())
 async def start(m: Message):
-    await m.answer("Salom! 👋 YouTube havolasini yuboring, keyin sifatni tanlang.")
+    if await guard(m):
+        await m.answer("Salom! Savolingizni yoki rasmni yuboring. /new — yangi suhbat.")
+
+
+@dp.message(Command("new"))
+async def new_chat(m: Message):
+    if await guard(m):
+        HISTORY.pop(m.chat.id, None)
+        await m.answer("Yangi suhbat boshlandi ✅")
 
 
 @dp.message(Command("id"))
@@ -171,72 +92,37 @@ async def my_id(m: Message):
     await m.answer(f"Sizning Telegram ID: {m.from_user.id}")
 
 
-@dp.message(F.text.regexp(URL_RE))
-async def handle_link(m: Message):
-    if not allowed(m.from_user.id):
-        await m.answer("Bu bot shaxsiy foydalanish uchun.")
+@dp.message(F.photo)
+async def on_photo(m: Message):
+    if not await guard(m):
         return
-    key = uuid.uuid4().hex[:8]
-    if len(PENDING) > 200:
-        PENDING.pop(next(iter(PENDING)))
-    PENDING[key] = URL_RE.search(m.text).group(0)
-    await m.answer("Nimani yuklaymiz?", reply_markup=keyboard(key))
-
-
-@dp.callback_query(F.data.startswith("y:"))
-async def on_choice(cb: CallbackQuery):
-    if not allowed(cb.from_user.id):
-        await cb.answer()
-        return
-    _, key, choice = cb.data.split(":")
-    url = PENDING.get(key)
-    if not url:
-        await cb.answer("Havola eskirgan, qayta yuboring.", show_alert=True)
-        return
-    await cb.answer()
-    msg = cb.message
-    await msg.edit_text("⏳ Yuklanmoqda... (YouTube sekinroq bo'lishi mumkin)")
-    folder = tempfile.mkdtemp(prefix="yt_")
+    await bot.send_chat_action(m.chat.id, "typing")
     try:
-        async with sem:
-            if choice == "mp3":
-                files = await asyncio.to_thread(dl_audio, url, folder)
-            else:
-                files = await asyncio.to_thread(dl_video, url, folder, int(choice))
-        if not files:
-            await msg.answer("❌ Fayl topilmadi.")
-            return
-        f = files[0]
-        if f.stat().st_size > MAX_BYTES:
-            await msg.answer("⚠️ Fayl 50 MB dan katta. Pastroq sifatni tanlang.")
-            return
-        if choice == "mp3":
-            await msg.answer_audio(FSInputFile(f))
-        else:
-            info = await asyncio.to_thread(probe_video, f)
-            thumb = await asyncio.to_thread(make_thumb, f)
-            await msg.answer_video(
-                FSInputFile(f),
-                supports_streaming=True,
-                duration=info.get("duration") or None,
-                width=info.get("width"),
-                height=info.get("height"),
-                thumbnail=FSInputFile(thumb) if thumb else None,
-            )
+        file = await bot.get_file(m.photo[-1].file_id)
+        buf = io.BytesIO()
+        await bot.download_file(file.file_path, buf)
+        question = m.caption or "Bu rasmda nima bor? Tushuntirib bering."
+        parts = [
+            types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"),
+            types.Part.from_text(text=question),
+        ]
+        await reply_long(m, await ask_gemini(m.chat.id, parts, f"[rasm] {question}"))
     except Exception as e:
-        logging.exception("Xato: %s", url)
-        await msg.answer(f"❌ Bajarib bo'lmadi.\n\n{str(e)[:1800]}")
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-        try:
-            await msg.delete()
-        except Exception:
-            pass
+        logging.exception("Rasm xatosi")
+        await m.answer(f"❌ Xato: {str(e)[:300]}")
 
 
 @dp.message(F.text)
-async def other(m: Message):
-    await m.answer("Iltimos, YouTube havolasini yuboring.")
+async def on_text(m: Message):
+    if not await guard(m):
+        return
+    await bot.send_chat_action(m.chat.id, "typing")
+    try:
+        parts = [types.Part.from_text(text=m.text)]
+        await reply_long(m, await ask_gemini(m.chat.id, parts, m.text))
+    except Exception as e:
+        logging.exception("Gemini xatosi")
+        await m.answer(f"❌ Xato: {str(e)[:300]}")
 
 
 async def start_web():
