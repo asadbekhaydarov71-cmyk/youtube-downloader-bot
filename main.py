@@ -39,7 +39,13 @@ CF_TOKEN = os.environ.get("CF_API_TOKEN", "")
 CF_STEPS = min(int(os.environ.get("CF_STEPS", "6")), 8)  # ko'p qadam = sifat yuqori, limit tez ketadi
 CF_LIMIT = int(os.environ.get("CF_DAILY_LIMIT", "100"))
 POLL_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # enter.pollinations.ai dan (bepul)
-VIDEO_MODEL = os.environ.get("VIDEO_MODEL", "wan-fast")  # /vmodels buyrug'i bilan ro'yxatni ko'ring
+# Video modellari ketma-ket sinaladi (vergul bilan). Pullik model 402 bersa, keyingisiga o'tadi.
+# Ro'yxatni /vmodels bilan ko'ring. Yangi akkaunt faqat "Quest" balansini sarflaydi.
+VIDEO_MODELS = [
+    x.strip()
+    for x in os.environ.get("VIDEO_MODELS", os.environ.get("VIDEO_MODEL", "nova-reel,grok-video")).split(",")
+    if x.strip()
+]
 VIDEO_SECONDS = os.environ.get("VIDEO_SECONDS", "5")
 VIDEO_LIMIT = int(os.environ.get("VIDEO_DAILY_LIMIT", "3"))  # kuniga nechta video (kredit tejash uchun)
 PUBLIC_BASE = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")).rstrip("/")
@@ -217,22 +223,27 @@ async def generate_image(prompt: str, style: str, aspect: str):
 async def pollinations_video(image_url: str, prompt: str, aspect: str) -> bytes:
     if not POLL_KEY:
         raise ProviderError("POLLINATIONS_API_KEY kiritilmagan", 3600)
-    params = {"model": VIDEO_MODEL, "duration": VIDEO_SECONDS, "image[0]": image_url}
-    if aspect == "landscape":
-        params["aspectRatio"] = "16:9"
-    elif aspect == "portrait":
-        params["aspectRatio"] = "9:16"
     url = f"https://gen.pollinations.ai/video/{quote(prompt[:500])}"
+    headers = {"Authorization": f"Bearer {POLL_KEY}"}
+    errors: list[str] = []
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=420)) as s:
-        async with s.get(url, params=params, headers={"Authorization": f"Bearer {POLL_KEY}"}) as r:
-            data = await r.read()
-            if r.status == 429:
-                raise ProviderError("429 (limit)", 900)
-            if r.status != 200 or not is_mp4(data):
+        for model in VIDEO_MODELS:
+            params = {"model": model, "duration": VIDEO_SECONDS, "image[0]": image_url}
+            if aspect == "landscape":
+                params["aspectRatio"] = "16:9"
+            elif aspect == "portrait":
+                params["aspectRatio"] = "9:16"
+            async with s.get(url, params=params, headers=headers) as r:
+                data = await r.read()
+                if r.status == 429:
+                    raise ProviderError("429 (limit)", 900)
+                if r.status == 200 and is_mp4(data):
+                    return data
                 snippet = data[:160].decode("utf-8", "ignore").replace("\n", " ")
-                cooldown = 3600 if r.status in (401, 402, 403) else 300
-                raise ProviderError(f"HTTP {r.status}: {snippet}", cooldown)
-            return data
+                errors.append(f"{model}: HTTP {r.status} {snippet[:110]}")
+                if r.status in (401, 403):
+                    break  # kalit muammosi: boshqa model yordam bermaydi
+    raise ProviderError(" | ".join(errors) or "javob kelmadi", 1800)
 
 
 VIDEO_PROVIDERS: list[Provider] = [
@@ -485,7 +496,7 @@ async def limits(m: Message):
     if await guard(m):
         lines = ["Rasm generatorlari:"] + [f"• {p.name}: {p.status()}" for p in PROVIDERS]
         lines += ["", "Video generatorlari:"] + [f"• {p.name}: {p.status()}" for p in VIDEO_PROVIDERS]
-        lines += ["", f"Video model: {VIDEO_MODEL}, {VIDEO_SECONDS} s", f"Ochiq manzil: {'bor' if PUBLIC_BASE else 'YO`Q (PUBLIC_URL kerak)'}"]
+        lines += ["", f"Video modellar: {', '.join(VIDEO_MODELS)} ({VIDEO_SECONDS} s)", f"Ochiq manzil: {'bor' if PUBLIC_BASE else 'YO`Q (PUBLIC_URL kerak)'}"]
         await m.answer("\n".join(lines))
 
 
