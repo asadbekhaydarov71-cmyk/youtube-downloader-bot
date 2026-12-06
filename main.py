@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import random
+import re
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
@@ -15,7 +17,13 @@ import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart, CommandObject
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
@@ -28,7 +36,13 @@ PORT = int(os.environ.get("PORT", "8080"))
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")  # ishlamasa: gemini-2.5-flash
 CF_ID = os.environ.get("CF_ACCOUNT_ID", "")
 CF_TOKEN = os.environ.get("CF_API_TOKEN", "")
-CF_LIMIT = int(os.environ.get("CF_DAILY_LIMIT", "120"))  # kuniga ~150-170 gacha chiqadi, ehtiyot uchun 120
+CF_STEPS = min(int(os.environ.get("CF_STEPS", "6")), 8)  # ko'p qadam = sifat yuqori, limit tez ketadi
+CF_LIMIT = int(os.environ.get("CF_DAILY_LIMIT", "100"))
+POLL_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # enter.pollinations.ai dan (bepul)
+VIDEO_MODEL = os.environ.get("VIDEO_MODEL", "wan-fast")  # /vmodels buyrug'i bilan ro'yxatni ko'ring
+VIDEO_SECONDS = os.environ.get("VIDEO_SECONDS", "5")
+VIDEO_LIMIT = int(os.environ.get("VIDEO_DAILY_LIMIT", "3"))  # kuniga nechta video (kredit tejash uchun)
+PUBLIC_BASE = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")).rstrip("/")
 SHOW_PROVIDER = os.environ.get("SHOW_PROVIDER", "1") == "1"
 # Faqat o'zingiz uchun: Telegram ID(lar). BO'SH BO'LSA BOT HECH KIMGA JAVOB BERMAYDI.
 ALLOWED = {
@@ -41,6 +55,7 @@ client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 HISTORY: dict[int, list[types.Content]] = {}
 MAX_TURNS = 20
 img_sem = asyncio.Semaphore(2)
+vid_sem = asyncio.Semaphore(1)
 
 # ======================================================= GENERATORLAR (ROUTER)
 SIZES = {"square": (1024, 1024), "landscape": (1344, 768), "portrait": (768, 1344)}
@@ -56,7 +71,7 @@ class ProviderError(Exception):
 @dataclass
 class Provider:
     name: str
-    call: Callable[[str, str], Awaitable[bytes]]  # (prompt, aspect) -> rasm baytlari
+    call: Callable[..., Awaitable[bytes]]
     enabled: bool
     limit: int | None  # kunlik limit (None = cheklanmagan, xato bo'lsa kutish)
     styles: dict  # uslub -> ball (qaysi uslubda kuchli)
@@ -91,16 +106,25 @@ def is_image(data: bytes) -> bool:
     return data[:3] == b"\xff\xd8\xff" or data[:4] == b"\x89PNG" or data[:4] == b"RIFF"
 
 
+def is_mp4(data: bytes) -> bool:
+    return len(data) > 12 and data[4:8] == b"ftyp"
+
+
 def pollinations(model: str):
     async def run(prompt: str, aspect: str) -> bytes:
         w, h = SIZES.get(aspect, SIZES["square"])
-        url = f"https://image.pollinations.ai/prompt/{quote(prompt[:600])}"
         params = {
             "width": w, "height": h, "seed": random.randint(1, 10**6),
             "model": model, "nologo": "true", "private": "true",
         }
+        headers = {}
+        if POLL_KEY:  # yangi birlashgan API (kalit bilan)
+            url = f"https://gen.pollinations.ai/image/{quote(prompt[:600])}"
+            headers["Authorization"] = f"Bearer {POLL_KEY}"
+        else:  # eski anonim API (qattiq cheklangan bo'lishi mumkin)
+            url = f"https://image.pollinations.ai/prompt/{quote(prompt[:600])}"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as s:
-            async with s.get(url, params=params) as r:
+            async with s.get(url, params=params, headers=headers) as r:
                 data = await r.read()
                 if r.status == 429:
                     raise ProviderError("429 (limit)", 600)
@@ -120,7 +144,7 @@ async def cloudflare_flux(prompt: str, aspect: str) -> bytes:
         async with s.post(
             url,
             headers={"Authorization": f"Bearer {CF_TOKEN}"},
-            json={"prompt": prompt[:1800], "steps": 4},
+            json={"prompt": prompt[:1800], "steps": CF_STEPS},
         ) as r:
             if r.status == 429:
                 raise ProviderError("429 (limit)", 600)
@@ -144,7 +168,7 @@ PROVIDERS: list[Provider] = [
              {"photo": 2, "art": 3, "anime": 2, "text": 1, "any": 2}, True),
     Provider("Pollinations Turbo", pollinations("turbo"), True, None,
              {"photo": 1, "art": 1, "anime": 1, "text": 0, "any": 1}, True),
-    # Yangi generator qo'shish: shu yerga yana bitta Provider(...) qo'shiladi.
+    # Yangi rasm generatori qo'shish: shu yerga yana bitta Provider(...) qo'shiladi.
 ]
 
 
@@ -189,14 +213,104 @@ async def generate_image(prompt: str, style: str, aspect: str):
             errors.append(f"{p.name}: {str(e)[:80]}")
 
 
+# ---------------------------------------------- VIDEO (rasm -> video) generatorlari
+async def pollinations_video(image_url: str, prompt: str, aspect: str) -> bytes:
+    if not POLL_KEY:
+        raise ProviderError("POLLINATIONS_API_KEY kiritilmagan", 3600)
+    params = {"model": VIDEO_MODEL, "duration": VIDEO_SECONDS, "image[0]": image_url}
+    if aspect == "landscape":
+        params["aspectRatio"] = "16:9"
+    elif aspect == "portrait":
+        params["aspectRatio"] = "9:16"
+    url = f"https://gen.pollinations.ai/video/{quote(prompt[:500])}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=420)) as s:
+        async with s.get(url, params=params, headers={"Authorization": f"Bearer {POLL_KEY}"}) as r:
+            data = await r.read()
+            if r.status == 429:
+                raise ProviderError("429 (limit)", 900)
+            if r.status != 200 or not is_mp4(data):
+                snippet = data[:160].decode("utf-8", "ignore").replace("\n", " ")
+                cooldown = 3600 if r.status in (401, 402, 403) else 300
+                raise ProviderError(f"HTTP {r.status}: {snippet}", cooldown)
+            return data
+
+
+VIDEO_PROVIDERS: list[Provider] = [
+    Provider("Pollinations Video", pollinations_video, bool(POLL_KEY), VIDEO_LIMIT, {}, True),
+    # Yangi video generatori qo'shish: shu yerga yana bitta Provider(...) qo'shiladi.
+]
+
+
+async def generate_video(image_url: str, prompt: str, aspect: str):
+    errors: list[str] = []
+    for p in VIDEO_PROVIDERS:
+        if not p.available():
+            continue
+        try:
+            data = await p.call(image_url, prompt, aspect)
+            p.used += 1
+            return p.name, data, errors
+        except ProviderError as e:
+            p.cooldown_until = time.time() + e.cooldown
+            errors.append(f"{p.name}: {e}")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            p.cooldown_until = time.time() + 300
+            errors.append(f"{p.name}: {type(e).__name__}")
+        except Exception as e:
+            logging.exception("Video xatosi: %s", p.name)
+            p.cooldown_until = time.time() + 300
+            errors.append(f"{p.name}: {str(e)[:80]}")
+    return None, None, errors
+
+
+# ============================== YARATILGAN RASMLAR (tasdiqlash uchun) VA VAQTINCHALIK URL
+IMAGES: dict[str, dict] = {}  # kalit -> {prompt, style, aspect, data, ts}
+PUBLIC: dict[str, tuple[bytes, float]] = {}  # token -> (rasm, amal qilish muddati)
+
+
+def store_image(prompt: str, style: str, aspect: str, data: bytes) -> str:
+    now = time.time()
+    for k in [k for k, v in IMAGES.items() if now - v["ts"] > 3600]:
+        IMAGES.pop(k, None)
+    while len(IMAGES) >= 30:
+        IMAGES.pop(next(iter(IMAGES)))
+    key = uuid.uuid4().hex[:8]
+    IMAGES[key] = {"prompt": prompt, "style": style, "aspect": aspect, "data": data, "ts": now}
+    return key
+
+
+def image_keyboard(key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎬 Video yaratish", callback_data=f"v:{key}"),
+                InlineKeyboardButton(text="🔄 Boshqa rasm", callback_data=f"r:{key}"),
+            ]
+        ]
+    )
+
+
+async def serve_tmp(request: web.Request) -> web.Response:
+    """Video generatori rasmni shu manzildan oladi (taxmin qilib bo'lmaydigan token, qisqa muddat)."""
+    token = request.match_info["name"].rsplit(".", 1)[0]
+    item = PUBLIC.get(token)
+    if not item or item[1] < time.time():
+        return web.Response(status=404)
+    data = item[0]
+    ctype = "image/png" if data[:4] == b"\x89PNG" else "image/webp" if data[:4] == b"RIFF" else "image/jpeg"
+    return web.Response(body=data, content_type=ctype)
+
+
 # ============================================================ GEMINI "REJISSYOR"
 ROUTER_SYSTEM = (
     "Siz Telegram'dagi yordamchisiz. Foydalanuvchi xabarini tahlil qilib, FAQAT JSON qaytaring.\n"
     "- Agar foydalanuvchi rasm chizish/yaratishni so'rasa: action='image'. prompt_en — rasm uchun "
-    "batafsil INGLIZCHA prompt (subyekt, muhit, yoritish, kompozitsiya, uslub; 50-120 so'z). "
+    "batafsil INGLIZCHA prompt: aniq bitta asosiy g'oya, subyekt, muhit, yoritish, kompozitsiya, kamera/uslub "
+    "va sifat so'zlari (masalan: highly detailed, sharp focus, natural lighting); 50-120 so'z. "
     "style: photo (realistik surat), anime, art (illyustratsiya/rassomlik), text (yozuvli plakat) yoki any. "
     "aspect: square, landscape (gorizontal) yoki portrait (vertikal). reply — 1 qisqa jumla foydalanuvchi tilida.\n"
-    "- Agar video yaratishni so'rasa: action='video', prompt_en — inglizcha prompt, reply — qisqa jumla.\n"
+    "- Agar to'g'ridan-to'g'ri video so'rasa: action='image' qiling (avval rasm yaratiladi, keyin foydalanuvchi "
+    "tasdiqlasa video qilinadi) va reply'da shuni qisqa ayting.\n"
     "- Boshqa hamma holatda: action='chat', reply — foydalanuvchi qaysi tilda yozsa, shu tilda aniq va qisqa javob "
     "(Markdown belgilarini kam ishlating).\n"
     "Zararli, zo'ravon yoki noqonuniy rasm so'ralsa: action='chat' va reply'da muloyim rad javobi."
@@ -240,13 +354,30 @@ async def make_plan(chat_id: int, text: str) -> Plan:
         plan = Plan(**{k: v for k, v in data.items() if k in Plan.model_fields})
     except Exception:
         plan = Plan(action="chat", reply=raw.strip() or "(Javob bo'sh keldi.)")
-    if plan.action not in ("chat", "image", "video"):
-        plan.action = "chat"
+    if plan.action not in ("chat", "image"):
+        plan.action = "image" if plan.prompt_en else "chat"
     if plan.style not in STYLES:
         plan.style = "any"
     if plan.aspect not in SIZES:
         plan.aspect = "square"
     return plan
+
+
+async def motion_prompt(image_prompt: str) -> str:
+    """Rasmni jonlantirish uchun qisqa 'harakat' prompti (Gemini yozadi)."""
+    try:
+        resp = await client.aio.models.generate_content(
+            model=MODEL,
+            contents=(
+                "Write one short English video prompt (max 40 words) to animate this still image: "
+                "subtle camera movement and natural motion of the elements, no scene change. "
+                f"Image description: {image_prompt}"
+            ),
+        )
+        return (resp.text or "").strip()[:400] or image_prompt[:300]
+    except Exception:
+        logging.exception("Harakat prompti xatosi")
+        return image_prompt[:300]
 
 
 async def ask_gemini_plain(chat_id: int, parts: list, user_text: str) -> str:
@@ -270,6 +401,10 @@ async def reply_long(m: Message, text: str):
         await m.answer(text[i : i + 4000])
 
 
+def allowed(uid: int) -> bool:
+    return uid in ALLOWED
+
+
 async def guard(m: Message) -> bool:
     if not ALLOWED:
         await m.answer(
@@ -281,6 +416,18 @@ async def guard(m: Message) -> bool:
         await m.answer("Bu bot shaxsiy foydalanish uchun.")
         return False
     return True
+
+
+async def send_new_image(m: Message, name: str, data: bytes, prompt: str, style: str, aspect: str, reply: str):
+    key = store_image(prompt, style, aspect, data)
+    caption = (reply or "")[:200]
+    if SHOW_PROVIDER:
+        caption = f"🖼 {name}\n\n{prompt}"[:1000]
+    await m.answer_photo(
+        BufferedInputFile(data, filename="image.jpg"),
+        caption=caption or None,
+        reply_markup=image_keyboard(key),
+    )
 
 
 async def handle_text(m: Message, text: str):
@@ -297,22 +444,13 @@ async def handle_text(m: Message, text: str):
         except Exception:
             pass
         if data and is_image(data):
-            caption = (plan.reply or "")[:200]
-            if SHOW_PROVIDER:
-                caption = f"🖼 {name}\n\n{plan.prompt_en}"[:1000]
-            await m.answer_photo(BufferedInputFile(data, filename="image.jpg"), caption=caption or None)
+            await send_new_image(m, name, data, plan.prompt_en, plan.style, plan.aspect, plan.reply)
             remember(m.chat.id, text, f"[rasm yaratildi: {plan.prompt_en[:300]}]")
         else:
             await m.answer(
                 "❌ Hozir hamma generatorlar band yoki limiti tugagan. Birozdan keyin urinib ko'ring.\n\n"
                 + "\n".join(errors[-4:])
             )
-    elif plan.action == "video":
-        await m.answer(
-            "🎬 Video yaratish hali ulanmagan (keyingi bosqich). "
-            "Hozircha rasm yaratib beraman. Tayyor prompt:\n\n" + plan.prompt_en
-        )
-        remember(m.chat.id, text, f"[video so'raldi: {plan.prompt_en[:300]}]")
     else:
         reply = plan.reply or "(Javob bo'sh keldi.)"
         await reply_long(m, reply)
@@ -324,7 +462,9 @@ async def start(m: Message):
     if await guard(m):
         await m.answer(
             "Salom! Savol yozing yoki rasm so'rang (masalan: «tunda yomg'irli Toshkent, kinematik»).\n"
-            "/img <tavsif> — rasm yaratish\n/limits — generatorlar holati\n/new — yangi suhbat"
+            "Rasm yaratilgach, yoqsa «🎬 Video yaratish» tugmasini bosing.\n\n"
+            "/img <tavsif> — rasm yaratish\n/limits — generatorlar holati\n"
+            "/vmodels — video modellari ro'yxati\n/new — yangi suhbat\n\nOvozli xabar 🎤, video 🎞 yoki YouTube havolasi ham yuborishingiz mumkin: men tushuntirib beraman."
         )
 
 
@@ -343,7 +483,23 @@ async def my_id(m: Message):
 @dp.message(Command("limits"))
 async def limits(m: Message):
     if await guard(m):
-        await m.answer("Generatorlar:\n" + "\n".join(f"• {p.name}: {p.status()}" for p in PROVIDERS))
+        lines = ["Rasm generatorlari:"] + [f"• {p.name}: {p.status()}" for p in PROVIDERS]
+        lines += ["", "Video generatorlari:"] + [f"• {p.name}: {p.status()}" for p in VIDEO_PROVIDERS]
+        lines += ["", f"Video model: {VIDEO_MODEL}, {VIDEO_SECONDS} s", f"Ochiq manzil: {'bor' if PUBLIC_BASE else 'YO`Q (PUBLIC_URL kerak)'}"]
+        await m.answer("\n".join(lines))
+
+
+@dp.message(Command("vmodels"))
+async def vmodels(m: Message):
+    if not await guard(m):
+        return
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+            async with s.get("https://gen.pollinations.ai/video/models") as r:
+                text = (await r.text())[:1800]
+        await m.answer(f"Pollinations video modellari (HTTP {r.status}):\n\n{text}")
+    except Exception as e:
+        await m.answer(f"❌ Xato: {str(e)[:300]}")
 
 
 @dp.message(Command("img"))
@@ -358,6 +514,65 @@ async def img_cmd(m: Message, command: CommandObject):
     except Exception as e:
         logging.exception("Rasm xatosi")
         await m.answer(f"❌ Xato: {str(e)[:300]}")
+
+
+@dp.callback_query(F.data.startswith("r:"))
+async def on_regen(cb: CallbackQuery):
+    if not allowed(cb.from_user.id):
+        await cb.answer()
+        return
+    item = IMAGES.get(cb.data[2:])
+    if not item:
+        await cb.answer("Rasm eskirgan, qaytadan so'rang.", show_alert=True)
+        return
+    await cb.answer("🔄 Yangi rasm yaratilmoqda...")
+    async with img_sem:
+        name, data, errors = await generate_image(item["prompt"], item["style"], item["aspect"])
+    if data and is_image(data):
+        await send_new_image(cb.message, name, data, item["prompt"], item["style"], item["aspect"], "")
+    else:
+        await cb.message.answer("❌ Yangi rasm yaratib bo'lmadi.\n\n" + "\n".join(errors[-4:]))
+
+
+@dp.callback_query(F.data.startswith("v:"))
+async def on_video(cb: CallbackQuery):
+    if not allowed(cb.from_user.id):
+        await cb.answer()
+        return
+    item = IMAGES.get(cb.data[2:])
+    if not item:
+        await cb.answer("Rasm eskirgan, qaytadan so'rang.", show_alert=True)
+        return
+    if not PUBLIC_BASE:
+        await cb.answer()
+        await cb.message.answer("❌ Ochiq manzil topilmadi. Render'da PUBLIC_URL o'zgaruvchisiga xizmat manzilini yozing.")
+        return
+    await cb.answer("🎬 Video yaratilmoqda, 1-3 daqiqa...")
+    note = await cb.message.answer("🎬 Video yaratilmoqda (1-3 daqiqa kuting)...")
+    token = uuid.uuid4().hex
+    try:
+        async with vid_sem:
+            await bot.send_chat_action(cb.message.chat.id, "upload_video")
+            mp = await motion_prompt(item["prompt"])
+            PUBLIC[token] = (item["data"], time.time() + 900)
+            name, data, errors = await generate_video(f"{PUBLIC_BASE}/tmp/{token}.jpg", mp, item["aspect"])
+    finally:
+        PUBLIC.pop(token, None)
+    try:
+        await note.delete()
+    except Exception:
+        pass
+    if data and len(data) <= 49 * 1024 * 1024:
+        await cb.message.answer_video(
+            BufferedInputFile(data, filename="video.mp4"),
+            supports_streaming=True,
+            caption=f"🎬 {name}\n\n{mp}"[:1000] if SHOW_PROVIDER else None,
+        )
+    elif data:
+        await cb.message.answer("⚠️ Video 50 MB dan katta, Telegram orqali yuborib bo'lmaydi.")
+    else:
+        why = "\n".join(errors[-3:]) or "Video generatori o'chiq yoki bugungi limiti tugagan (/limits)."
+        await cb.message.answer(f"❌ Video yaratib bo'lmadi.\n\n{why}")
 
 
 @dp.message(F.photo)
@@ -380,11 +595,125 @@ async def on_photo(m: Message):
         await m.answer(f"❌ Xato: {str(e)[:300]}")
 
 
+AUDIO_MIME = {
+    "audio/mpeg": "audio/mp3", "audio/x-wav": "audio/wav", "audio/mp4": "audio/aac",
+    "audio/x-m4a": "audio/aac", "audio/m4a": "audio/aac", "audio/x-aac": "audio/aac",
+}
+
+
+async def transcribe(data: bytes, mime: str) -> str:
+    """Gemini ovozni matnga aylantiradi (asl tilida)."""
+    resp = await client.aio.models.generate_content(
+        model=MODEL,
+        contents=[
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_bytes(data=data, mime_type=mime),
+                    types.Part.from_text(
+                        text="Transcribe this audio exactly in its original language "
+                        "(Uzbek, Russian, English, etc.). Return only the transcript text, nothing else."
+                    ),
+                ],
+            )
+        ],
+    )
+    return (resp.text or "").strip()
+
+
+async def handle_audio(m: Message, file_id: str, mime: str, duration: int | None):
+    if not await guard(m):
+        return
+    if duration and duration > 600:
+        await m.answer("⚠️ Ovozli xabar 10 daqiqadan uzun.")
+        return
+    await bot.send_chat_action(m.chat.id, "typing")
+    try:
+        file = await bot.get_file(file_id)
+        buf = io.BytesIO()
+        await bot.download_file(file.file_path, buf)
+        text = await transcribe(buf.getvalue(), AUDIO_MIME.get(mime, mime))
+        if not text:
+            await m.answer("🤷 Ovozni tushunib bo'lmadi.")
+            return
+        await m.answer(f"🎤 {text}"[:4000])
+        await handle_text(m, text)  # matn kabi: javob yoki rasm yaratish
+    except Exception as e:
+        logging.exception("Ovoz xatosi")
+        await m.answer(f"❌ Ovozni o'qib bo'lmadi: {str(e)[:300]}")
+
+
+@dp.message(F.voice)
+async def on_voice(m: Message):
+    await handle_audio(m, m.voice.file_id, m.voice.mime_type or "audio/ogg", m.voice.duration)
+
+
+@dp.message(F.audio)
+async def on_audio(m: Message):
+    await handle_audio(m, m.audio.file_id, m.audio.mime_type or "audio/mp3", m.audio.duration)
+
+
+YT_RE = re.compile(
+    r"https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch|shorts)\S*|youtu\.be/\S+)", re.IGNORECASE
+)
+VIDEO_QUESTION = "Bu videoda nima bo'layotganini va nima deyilganini qisqacha tushuntiring."
+
+
+async def handle_video_file(m: Message, file_id: str, mime: str, duration: int | None, size: int | None):
+    if not await guard(m):
+        return
+    if size and size > 19 * 1024 * 1024:
+        await m.answer("⚠️ Video 20 MB dan katta: Telegram botlar bundan kattasini yuklay olmaydi.")
+        return
+    if duration and duration > 300:
+        await m.answer("⚠️ Video 5 daqiqadan uzun. Qisqaroq qismini yuboring.")
+        return
+    await bot.send_chat_action(m.chat.id, "typing")
+    try:
+        file = await bot.get_file(file_id)
+        buf = io.BytesIO()
+        await bot.download_file(file.file_path, buf)
+        question = m.caption or VIDEO_QUESTION
+        parts = [
+            types.Part.from_bytes(data=buf.getvalue(), mime_type=mime or "video/mp4"),
+            types.Part.from_text(text=question),
+        ]
+        await reply_long(m, await ask_gemini_plain(m.chat.id, parts, f"[video] {question}"))
+    except Exception as e:
+        logging.exception("Video tahlili xatosi")
+        await m.answer(f"❌ Videoni o'qib bo'lmadi: {str(e)[:300]}")
+
+
+async def handle_youtube(m: Message, url: str, question: str):
+    """Gemini YouTube havolasini o'zi ko'radi (yuklab olish shart emas)."""
+    await bot.send_chat_action(m.chat.id, "typing")
+    try:
+        q = question or "Bu video nima haqida? Asosiy fikrlarini qisqacha tushuntiring."
+        parts = [types.Part(file_data=types.FileData(file_uri=url)), types.Part.from_text(text=q)]
+        await reply_long(m, await ask_gemini_plain(m.chat.id, parts, f"[YouTube] {q}"))
+    except Exception as e:
+        logging.exception("YouTube tahlili xatosi")
+        await m.answer(
+            "❌ YouTube videoni o'qib bo'lmadi (video yopiq, juda uzun yoki limit tugagan bo'lishi mumkin).\n\n"
+            f"{str(e)[:300]}"
+        )
+
+
+@dp.message(F.video | F.video_note | F.animation)
+async def on_video_msg(m: Message):
+    v = m.video or m.video_note or m.animation
+    await handle_video_file(m, v.file_id, getattr(v, "mime_type", None) or "video/mp4", v.duration, v.file_size)
+
+
 @dp.message(F.text)
 async def on_text(m: Message):
     if not await guard(m):
         return
     try:
+        yt = YT_RE.search(m.text)
+        if yt:
+            await handle_youtube(m, yt.group(0), m.text.replace(yt.group(0), "").strip())
+            return
         await handle_text(m, m.text)
     except Exception as e:
         logging.exception("Gemini xatosi")
@@ -394,6 +723,7 @@ async def on_text(m: Message):
 async def start_web():
     app = web.Application()
     app.router.add_get("/", lambda request: web.Response(text="ok"))
+    app.router.add_get("/tmp/{name}", serve_tmp)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
