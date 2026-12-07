@@ -6,6 +6,8 @@ import logging
 import os
 import random
 import re
+import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -36,8 +38,11 @@ PORT = int(os.environ.get("PORT", "8080"))
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")  # ishlamasa: gemini-2.5-flash
 CF_ID = os.environ.get("CF_ACCOUNT_ID", "")
 CF_TOKEN = os.environ.get("CF_API_TOKEN", "")
-CF_STEPS = min(int(os.environ.get("CF_STEPS", "6")), 8)  # ko'p qadam = sifat yuqori, limit tez ketadi
-CF_LIMIT = int(os.environ.get("CF_DAILY_LIMIT", "100"))
+CF_STEPS = min(int(os.environ.get("CF_STEPS", "8")), 8)  # 8 = eng yuqori sifat (Cloudflare maksimumi)
+CF_LIMIT = int(os.environ.get("CF_DAILY_LIMIT", "90"))  # 8 qadamda kuniga ~100 ta rasm chiqadi
+POLISH = os.environ.get("POLISH", "1") == "1"  # rasmni yengil o'tkirlash va rangini jonlantirish (ffmpeg)
+ANIM_SECONDS = int(os.environ.get("ANIM_SECONDS", "6"))
+AI_VIDEO = os.environ.get("ENABLE_AI_VIDEO", "0") == "1"  # pullik AI video tugmasi (standart: o'chiq)
 POLL_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # enter.pollinations.ai dan (bepul)
 # Video modellari ketma-ket sinaladi (vergul bilan). Pullik model 402 bersa, keyingisiga o'tadi.
 # Ro'yxatni /vmodels bilan ko'ring. Yangi akkaunt faqat "Quest" balansini sarflaydi.
@@ -62,6 +67,7 @@ HISTORY: dict[int, list[types.Content]] = {}
 MAX_TURNS = 20
 img_sem = asyncio.Semaphore(2)
 vid_sem = asyncio.Semaphore(1)
+anim_sem = asyncio.Semaphore(1)  # ffmpeg xotirani ko'p oladi: bittadan
 
 # ======================================================= GENERATORLAR (ROUTER)
 SIZES = {"square": (1024, 1024), "landscape": (1344, 768), "portrait": (768, 1344)}
@@ -274,6 +280,76 @@ async def generate_video(image_url: str, prompt: str, aspect: str):
     return None, None, errors
 
 
+# ======================================= FFMPEG: rasmni yaxshilash va tekin animatsiya
+OUT_SIZES = {"square": (720, 720), "landscape": (1280, 720), "portrait": (720, 1280)}
+
+
+def img_ext(data: bytes) -> str:
+    return ".png" if data[:4] == b"\x89PNG" else ".webp" if data[:4] == b"RIFF" else ".jpg"
+
+
+def run_ffmpeg(args: list, timeout: int = 240):
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + args,
+        capture_output=True, timeout=timeout,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.decode("utf-8", "ignore")[-300:] or "ffmpeg xatosi")
+
+
+def polish_image(data: bytes) -> bytes:
+    """Yengil o'tkirlash + rang: sifat sezilarli yaxshilanadi, haddan oshirilmaydi."""
+    if not POLISH:
+        return data
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "in" + img_ext(data)), os.path.join(d, "out.jpg")
+            with open(src, "wb") as f:
+                f.write(data)
+            run_ffmpeg([
+                "-i", src, "-vf",
+                "unsharp=5:5:0.5:5:5:0.0,eq=contrast=1.03:saturation=1.05",
+                "-q:v", "2", out,
+            ], timeout=120)
+            with open(out, "rb") as f:
+                res = f.read()
+            return res if is_image(res) else data
+    except Exception:
+        logging.exception("Rasmni yaxshilashda xato (asl rasm qoldirildi)")
+        return data
+
+
+def make_animation(data: bytes, aspect: str, seconds: int = 6) -> bytes:
+    """Rasmdan tekin 'jonli' video: yengil yaqinlashish/uzoqlashish yoki yon tomonga siljish (Ken Burns)."""
+    ow, oh = OUT_SIZES.get(aspect, OUT_SIZES["square"])
+    fps = 25
+    frames = seconds * fps
+    effect = random.choice(["zin", "zout", "left", "right"])
+    cx, cy = "iw/2-iw/zoom/2", "ih/2-ih/zoom/2"
+    if effect == "zin":
+        z, x, y = f"1+0.14*on/{frames}", cx, cy
+    elif effect == "zout":
+        z, x, y = f"1+0.14*(1-on/{frames})", cx, cy
+    elif effect == "left":
+        z, x, y = "1.14", f"(iw-iw/zoom)*(1-on/{frames})", cy
+    else:
+        z, x, y = "1.14", f"(iw-iw/zoom)*on/{frames}", cy
+    vf = (
+        f"scale={ow * 2}:{oh * 2}:force_original_aspect_ratio=increase:flags=lanczos,crop={ow * 2}:{oh * 2},"
+        f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={ow}x{oh}:fps={fps},format=yuv420p"
+    )
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "in" + img_ext(data)), os.path.join(d, "out.mp4")
+        with open(src, "wb") as f:
+            f.write(data)
+        run_ffmpeg([
+            "-i", src, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-movflags", "+faststart", "-an", out,
+        ])
+        with open(out, "rb") as f:
+            return f.read()
+
+
 # ============================== YARATILGAN RASMLAR (tasdiqlash uchun) VA VAQTINCHALIK URL
 IMAGES: dict[str, dict] = {}  # kalit -> {prompt, style, aspect, data, ts}
 PUBLIC: dict[str, tuple[bytes, float]] = {}  # token -> (rasm, amal qilish muddati)
@@ -291,14 +367,15 @@ def store_image(prompt: str, style: str, aspect: str, data: bytes) -> str:
 
 
 def image_keyboard(key: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🎬 Video yaratish", callback_data=f"v:{key}"),
-                InlineKeyboardButton(text="🔄 Boshqa rasm", callback_data=f"r:{key}"),
-            ]
+    rows = [
+        [
+            InlineKeyboardButton(text="🎞 Animatsiya (tekin)", callback_data=f"a:{key}"),
+            InlineKeyboardButton(text="🔄 Boshqa rasm", callback_data=f"r:{key}"),
         ]
-    )
+    ]
+    if AI_VIDEO:
+        rows.append([InlineKeyboardButton(text="🎬 AI video (pullik)", callback_data=f"v:{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def serve_tmp(request: web.Request) -> web.Response:
@@ -315,13 +392,18 @@ async def serve_tmp(request: web.Request) -> web.Response:
 # ============================================================ GEMINI "REJISSYOR"
 ROUTER_SYSTEM = (
     "Siz Telegram'dagi yordamchisiz. Foydalanuvchi xabarini tahlil qilib, FAQAT JSON qaytaring.\n"
-    "- Agar foydalanuvchi rasm chizish/yaratishni so'rasa: action='image'. prompt_en — rasm uchun "
-    "batafsil INGLIZCHA prompt: aniq bitta asosiy g'oya, subyekt, muhit, yoritish, kompozitsiya, kamera/uslub "
-    "va sifat so'zlari (masalan: highly detailed, sharp focus, natural lighting); 50-120 so'z. "
-    "style: photo (realistik surat), anime, art (illyustratsiya/rassomlik), text (yozuvli plakat) yoki any. "
-    "aspect: square, landscape (gorizontal) yoki portrait (vertikal). reply — 1 qisqa jumla foydalanuvchi tilida.\n"
+    "- Agar foydalanuvchi rasm chizish/yaratishni so'rasa (yoki oldingi rasmni o'zgartirishni so'rasa): action='image'. "
+    "prompt_en — rasm uchun INGLIZCHA prompt. FLUX modeli tabiiy gaplarni yaxshi tushunadi, shuning uchun "
+    "teglar ro'yxati emas, 2-4 ta aniq jumla yozing (jami 40-90 so'z): bitta asosiy subyekt va uning aniq tafsilotlari "
+    "(kiyim, material, ifoda), muhit va fon, yoritish (masalan: soft golden-hour light, dramatic rim light), "
+    "kompozitsiya va kamera, ranglar palitrasi. Uslubga qarab: photo uchun 'shot on a 35mm lens, shallow depth of field, "
+    "realistic skin texture, natural colors'; anime uchun 'clean line art, vibrant cel shading, detailed background'; "
+    "art uchun rassomlik uslubi va texnikasi; text uchun plakatdagi matnni qo'shtirnoq ichida aynan yozing. "
+    "Salbiy gaplar (no, without) ishlatmang, kerakli narsani ijobiy tarzda ayting. "
+    "style: photo, anime, art, text yoki any. aspect: square, landscape (gorizontal) yoki portrait (vertikal). "
+    "reply — 1 qisqa jumla foydalanuvchi tilida.\n"
     "- Agar to'g'ridan-to'g'ri video so'rasa: action='image' qiling (avval rasm yaratiladi, keyin foydalanuvchi "
-    "tasdiqlasa video qilinadi) va reply'da shuni qisqa ayting.\n"
+    "animatsiya qiladi) va reply'da shuni qisqa ayting.\n"
     "- Boshqa hamma holatda: action='chat', reply — foydalanuvchi qaysi tilda yozsa, shu tilda aniq va qisqa javob "
     "(Markdown belgilarini kam ishlating).\n"
     "Zararli, zo'ravon yoki noqonuniy rasm so'ralsa: action='chat' va reply'da muloyim rad javobi."
@@ -455,6 +537,7 @@ async def handle_text(m: Message, text: str):
         except Exception:
             pass
         if data and is_image(data):
+            data = await asyncio.to_thread(polish_image, data)
             await send_new_image(m, name, data, plan.prompt_en, plan.style, plan.aspect, plan.reply)
             remember(m.chat.id, text, f"[rasm yaratildi: {plan.prompt_en[:300]}]")
         else:
@@ -473,7 +556,8 @@ async def start(m: Message):
     if await guard(m):
         await m.answer(
             "Salom! Savol yozing yoki rasm so'rang (masalan: «tunda yomg'irli Toshkent, kinematik»).\n"
-            "Rasm yaratilgach, yoqsa «🎬 Video yaratish» tugmasini bosing.\n\n"
+            "Rasm yaratilgach, yoqsa «🎞 Animatsiya» tugmasini bosing (tekin, kamera harakati).\n"
+            "Rasmni o'zgartirish uchun shunchaki yozing: «yorqinroq qil», «kechga o'zgartir».\n\n"
             "/img <tavsif> — rasm yaratish\n/limits — generatorlar holati\n"
             "/vmodels — video modellari ro'yxati\n/new — yangi suhbat\n\nOvozli xabar 🎤, video 🎞 yoki YouTube havolasi ham yuborishingiz mumkin: men tushuntirib beraman."
         )
@@ -562,9 +646,41 @@ async def on_regen(cb: CallbackQuery):
     async with img_sem:
         name, data, errors = await generate_image(item["prompt"], item["style"], item["aspect"])
     if data and is_image(data):
+        data = await asyncio.to_thread(polish_image, data)
         await send_new_image(cb.message, name, data, item["prompt"], item["style"], item["aspect"], "")
     else:
         await cb.message.answer("❌ Yangi rasm yaratib bo'lmadi.\n\n" + "\n".join(errors[-4:]))
+
+
+@dp.callback_query(F.data.startswith("a:"))
+async def on_animate(cb: CallbackQuery):
+    if not allowed(cb.from_user.id):
+        await cb.answer()
+        return
+    item = IMAGES.get(cb.data[2:])
+    if not item:
+        await cb.answer("Rasm eskirgan, qaytadan so'rang.", show_alert=True)
+        return
+    await cb.answer("🎞 Animatsiya tayyorlanmoqda...")
+    note = await cb.message.answer("🎞 Animatsiya tayyorlanmoqda (10-40 soniya)...")
+    try:
+        async with anim_sem:
+            await bot.send_chat_action(cb.message.chat.id, "upload_video")
+            video = await asyncio.to_thread(make_animation, item["data"], item["aspect"], ANIM_SECONDS)
+        ow, oh = OUT_SIZES.get(item["aspect"], OUT_SIZES["square"])
+        await cb.message.answer_video(
+            BufferedInputFile(video, filename="animation.mp4"),
+            width=ow, height=oh, duration=ANIM_SECONDS, supports_streaming=True,
+            caption="🎞 Tekin animatsiya (kamera harakati)",
+        )
+    except Exception as e:
+        logging.exception("Animatsiya xatosi")
+        await cb.message.answer(f"❌ Animatsiya yaratib bo'lmadi: {str(e)[:300]}")
+    finally:
+        try:
+            await note.delete()
+        except Exception:
+            pass
 
 
 @dp.callback_query(F.data.startswith("v:"))
