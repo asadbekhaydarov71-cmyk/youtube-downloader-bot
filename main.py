@@ -562,27 +562,67 @@ async def make_plan(chat_id: int, text: str) -> Plan:
     return plan
 
 
+def resp_text(resp) -> str:
+    """Javob matnini xavfsiz ajratib oladi (resp.text bo'sh bo'lsa, qismlardan yig'adi)."""
+    try:
+        t = resp.text
+        if t and t.strip():
+            return t.strip()
+    except Exception:
+        pass
+    out: list[str] = []
+    for c in (getattr(resp, "candidates", None) or []):
+        content = getattr(c, "content", None)
+        for part in (getattr(content, "parts", None) or []):
+            if getattr(part, "text", None) and not getattr(part, "thought", False):
+                out.append(part.text)
+    return "".join(out).strip()
+
+
+def empty_reason(resp) -> str:
+    """Nega javob bo'sh kelganini qisqa ko'rsatadi (diagnostika uchun)."""
+    try:
+        fb = getattr(resp, "prompt_feedback", None)
+        block = getattr(fb, "block_reason", None) if fb else None
+        cands = getattr(resp, "candidates", None) or []
+        fin = cands[0].finish_reason if cands else None
+        return f"finish={fin}, block={block}, candidates={len(cands)}"
+    except Exception:
+        return "noma'lum"
+
+
 async def chat_reply(chat_id: int, text: str) -> str:
-    """Asosiy suhbat javobi: kuchli model + Google Search (bo'lsa)."""
+    """Asosiy suhbat javobi: kuchli model + Google Search (bo'lsa). Bo'sh/xato javobda keyingisiga o'tadi."""
     contents = HISTORY.get(chat_id, []) + [text_content("user", text)]
-    plain_cfg = types.GenerateContentConfig(system_instruction=CHAT_SYSTEM)
+    configs = []
     if ENABLE_SEARCH:
-        try:
-            resp = await gen(
-                MODELS,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=CHAT_SYSTEM,
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                ),
-            )
-            out = (resp.text or "").strip()
+        configs.append(types.GenerateContentConfig(
+            system_instruction=CHAT_SYSTEM,
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+        ))
+    configs.append(types.GenerateContentConfig(system_instruction=CHAT_SYSTEM))
+
+    reasons: list[str] = []
+    last_err: Exception | None = None
+    got_empty = False
+    for cfg in configs:
+        for m in MODELS:
+            try:
+                resp = await client.aio.models.generate_content(model=m, contents=contents, config=cfg)
+            except Exception as e:
+                logging.warning("Suhbat: '%s' xato berdi: %s", m, str(e)[:150])
+                last_err = e
+                continue
+            out = resp_text(resp)
             if out:
                 return out
-        except Exception:
-            logging.exception("Qidiruv bilan javob olinmadi, qidiruvsiz urinaman")
-    resp = await gen(MODELS, contents=contents, config=plain_cfg)
-    return (resp.text or "").strip() or "(Javob bo'sh keldi.)"
+            got_empty = True
+            why = f"{m}: {empty_reason(resp)}"
+            logging.warning("Suhbat: bo'sh javob (%s)", why)
+            reasons.append(why)
+    if last_err and not got_empty:
+        raise last_err
+    return "(Javob bo'sh keldi.) " + "; ".join(reasons[-2:])
 
 
 async def motion_prompt(image_prompt: str) -> str:
@@ -610,7 +650,9 @@ async def ask_gemini_plain(chat_id: int, parts: list, user_text: str) -> str:
         contents=contents,
         config=types.GenerateContentConfig(system_instruction=PLAIN_SYSTEM),
     )
-    text = (resp.text or "").strip() or "(Javob bo'sh keldi.)"
+    text = resp_text(resp)
+    if not text:
+        return "(Javob bo'sh keldi.) " + empty_reason(resp)
     remember(chat_id, user_text, text)
     return text
 
@@ -676,7 +718,8 @@ async def handle_text(m: Message, text: str):
         # Rejissyor rad javobi bergan bo'lsa (zararli so'rov), shuni ko'rsatamiz; aks holda kuchli suhbat modeli javob beradi
         reply = plan.reply.strip() or await chat_reply(m.chat.id, text)
         await reply_long(m, reply)
-        remember(m.chat.id, text, reply)
+        if not reply.startswith("(Javob bo'sh keldi"):
+            remember(m.chat.id, text, reply)
 
 
 @dp.message(CommandStart())
