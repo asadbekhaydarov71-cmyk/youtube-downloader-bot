@@ -43,9 +43,9 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.environ.get("PORT", "8080"))
 
 # Gemini modellari. Suhbat uchun kuchliroq, "rejissyor" (rasm/chat tanlash) uchun arzonroq model.
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-ROUTER_MODEL = os.environ.get("ROUTER_MODEL", "gemini-2.5-flash-lite")
-FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]  # asosiysi limit/xato bersa, shularga o'tadi
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+ROUTER_MODEL = os.environ.get("ROUTER_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]  # asosiysi limit/xato bersa, shularga o'tadi
 MODELS = list(dict.fromkeys([MODEL] + FALLBACK_MODELS))
 ROUTER_MODELS = list(dict.fromkeys([ROUTER_MODEL] + FALLBACK_MODELS[::-1]))
 ENABLE_SEARCH = os.environ.get("ENABLE_SEARCH", "1") == "1"  # Google Search (internetdan qidirish)
