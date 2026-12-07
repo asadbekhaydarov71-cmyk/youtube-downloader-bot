@@ -30,19 +30,33 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
+try:  # ixtiyoriy: Hugging Face Space orqali tekin video
+    from gradio_client import Client as GradioClient, handle_file
+except Exception:  # gradio_client o'rnatilmagan bo'lsa ham bot ishlayveradi
+    GradioClient = None
+    handle_file = None
+
 logging.basicConfig(level=logging.INFO)
 
 # ---------------------------------------------------------------- sozlamalar
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.environ.get("PORT", "8080"))
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")  # ishlamasa: gemini-2.5-flash
+
+# Gemini modellari. Suhbat uchun kuchliroq, "rejissyor" (rasm/chat tanlash) uchun arzonroq model.
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+ROUTER_MODEL = os.environ.get("ROUTER_MODEL", "gemini-2.5-flash-lite")
+FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]  # asosiysi limit/xato bersa, shularga o'tadi
+MODELS = list(dict.fromkeys([MODEL] + FALLBACK_MODELS))
+ROUTER_MODELS = list(dict.fromkeys([ROUTER_MODEL] + FALLBACK_MODELS[::-1]))
+ENABLE_SEARCH = os.environ.get("ENABLE_SEARCH", "1") == "1"  # Google Search (internetdan qidirish)
+
 CF_ID = os.environ.get("CF_ACCOUNT_ID", "")
 CF_TOKEN = os.environ.get("CF_API_TOKEN", "")
 CF_STEPS = min(int(os.environ.get("CF_STEPS", "8")), 8)  # 8 = eng yuqori sifat (Cloudflare maksimumi)
 CF_LIMIT = int(os.environ.get("CF_DAILY_LIMIT", "90"))  # 8 qadamda kuniga ~100 ta rasm chiqadi
 POLISH = os.environ.get("POLISH", "1") == "1"  # rasmni yengil o'tkirlash va rangini jonlantirish (ffmpeg)
 ANIM_SECONDS = int(os.environ.get("ANIM_SECONDS", "6"))
-AI_VIDEO = os.environ.get("ENABLE_AI_VIDEO", "0") == "1"  # pullik AI video tugmasi (standart: o'chiq)
+AI_VIDEO = os.environ.get("ENABLE_AI_VIDEO", "0") == "1"  # AI video tugmasi (standart: o'chiq)
 POLL_KEY = os.environ.get("POLLINATIONS_API_KEY", "")  # enter.pollinations.ai dan (bepul)
 # Video modellari ketma-ket sinaladi (vergul bilan). Pullik model 402 bersa, keyingisiga o'tadi.
 # Ro'yxatni /vmodels bilan ko'ring. Yangi akkaunt faqat "Quest" balansini sarflaydi.
@@ -53,6 +67,13 @@ VIDEO_MODELS = [
 ]
 VIDEO_SECONDS = os.environ.get("VIDEO_SECONDS", "5")
 VIDEO_LIMIT = int(os.environ.get("VIDEO_DAILY_LIMIT", "3"))  # kuniga nechta video (kredit tejash uchun)
+
+# Hugging Face Space (ixtiyoriy, tekin rasm->video). Ishlashi uchun HF_TOKEN va HF_SPACE kerak.
+HF_TOKEN = os.environ.get("HF_TOKEN", "")
+HF_SPACE = os.environ.get("HF_SPACE", "")  # masalan: "owner/space-name"
+HF_API_NAME = os.environ.get("HF_API_NAME", "/generate")  # Client(...).view_api() dan oling
+HF_LIMIT = int(os.environ.get("HF_DAILY_LIMIT", "2"))
+
 PUBLIC_BASE = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")).rstrip("/")
 SHOW_PROVIDER = os.environ.get("SHOW_PROVIDER", "1") == "1"
 # Faqat o'zingiz uchun: Telegram ID(lar). BO'SH BO'LSA BOT HECH KIMGA JAVOB BERMAYDI.
@@ -64,10 +85,40 @@ bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 HISTORY: dict[int, list[types.Content]] = {}
-MAX_TURNS = 20
+MAX_TURNS = 40
 img_sem = asyncio.Semaphore(2)
 vid_sem = asyncio.Semaphore(1)
 anim_sem = asyncio.Semaphore(1)  # ffmpeg xotirani ko'p oladi: bittadan
+
+
+# ============================================================ GEMINI YORDAMCHILARI
+def retryable(e: Exception) -> bool:
+    """Limit tugagan, model topilmadi yoki vaqtincha band bo'lsa: keyingi modelga o'tamiz."""
+    s = str(e)
+    return any(k in s for k in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "503", "UNAVAILABLE"))
+
+
+async def gen(models: list[str], **kw):
+    """Modellarni ketma-ket sinaydi. Birinchisi limit/xato bersa, keyingisiga o'tadi."""
+    last: Exception | None = None
+    for m in models:
+        try:
+            return await client.aio.models.generate_content(model=m, **kw)
+        except Exception as e:
+            if retryable(e):
+                logging.warning("Gemini '%s' ishlamadi (%s), keyingisiga o'tilmoqda", m, str(e)[:120])
+                last = e
+                continue
+            raise
+    raise last if last else RuntimeError("Gemini modeli topilmadi")
+
+
+def err_text(e: Exception) -> str:
+    s = str(e)
+    if "429" in s or "RESOURCE_EXHAUSTED" in s:
+        return "Gemini limiti tugagan. Birozdan keyin urinib ko'ring."
+    return s[:300]
+
 
 # ======================================================= GENERATORLAR (ROUTER)
 SIZES = {"square": (1024, 1024), "landscape": (1344, 768), "portrait": (768, 1344)}
@@ -249,11 +300,49 @@ async def pollinations_video(image_url: str, prompt: str, aspect: str) -> bytes:
                 errors.append(f"{model}: HTTP {r.status} {snippet[:420]}")
                 if r.status in (401, 403):
                     break  # kalit muammosi: boshqa model yordam bermaydi
-    raise ProviderError(" | ".join(errors) or "javob kelmadi", 1800)
+    # Pullik/balans muammosi (402) bo'lsa uzoqroq kutamiz, boshqa xatolarda qisqa
+    cooldown = 1800 if any("HTTP 402" in e for e in errors) else 300
+    raise ProviderError(" | ".join(errors) or "javob kelmadi", cooldown)
+
+
+def _video_path(res) -> str | None:
+    """gradio_client natijasidan video fayl yo'lini ajratib oladi."""
+    if isinstance(res, (list, tuple)):
+        res = res[0] if res else None
+    if isinstance(res, dict):
+        res = res.get("video") or res.get("path") or res.get("value")
+        if isinstance(res, dict):
+            res = res.get("path")
+    return res if isinstance(res, str) else None
+
+
+async def hf_video(image_url: str, prompt: str, aspect: str) -> bytes:
+    """Hugging Face Space orqali rasm -> video (ZeroGPU kunlik kvotasi hisobidan)."""
+    if GradioClient is None:
+        raise ProviderError("gradio_client o'rnatilmagan", 3600)
+
+    def run() -> bytes:
+        c = GradioClient(HF_SPACE, token=HF_TOKEN)
+        # Parametrlar tartibi Spacega bog'liq: c.view_api() natijasiga qarab moslang.
+        res = c.predict(handle_file(image_url), prompt, api_name=HF_API_NAME)
+        path = _video_path(res)
+        if not path:
+            raise RuntimeError("video fayl topilmadi")
+        with open(path, "rb") as f:
+            return f.read()
+
+    try:
+        data = await asyncio.wait_for(asyncio.to_thread(run), timeout=420)
+    except Exception as e:
+        raise ProviderError(str(e)[:150], 900)
+    if not is_mp4(data):
+        raise ProviderError("javob video emas", 900)
+    return data
 
 
 VIDEO_PROVIDERS: list[Provider] = [
     Provider("Pollinations Video", pollinations_video, bool(POLL_KEY), VIDEO_LIMIT, {}, True),
+    Provider("HF Video", hf_video, bool(HF_TOKEN and HF_SPACE and GradioClient), HF_LIMIT, {}, True),
     # Yangi video generatori qo'shish: shu yerga yana bitta Provider(...) qo'shiladi.
 ]
 
@@ -322,6 +411,8 @@ def polish_image(data: bytes) -> bytes:
 def make_animation(data: bytes, aspect: str, seconds: int = 6) -> bytes:
     """Rasmdan tekin 'jonli' video: yengil yaqinlashish/uzoqlashish yoki yon tomonga siljish (Ken Burns)."""
     ow, oh = OUT_SIZES.get(aspect, OUT_SIZES["square"])
+    # Oraliq kattalashtirish 2x emas, 1.5x: Render'ning tekin tarifida xotira kam
+    sw, sh = int(ow * 1.5) // 2 * 2, int(oh * 1.5) // 2 * 2
     fps = 25
     frames = seconds * fps
     effect = random.choice(["zin", "zout", "left", "right"])
@@ -335,7 +426,7 @@ def make_animation(data: bytes, aspect: str, seconds: int = 6) -> bytes:
     else:
         z, x, y = "1.14", f"(iw-iw/zoom)*on/{frames}", cy
     vf = (
-        f"scale={ow * 2}:{oh * 2}:force_original_aspect_ratio=increase:flags=lanczos,crop={ow * 2}:{oh * 2},"
+        f"scale={sw}:{sh}:force_original_aspect_ratio=increase:flags=lanczos,crop={sw}:{sh},"
         f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={ow}x{oh}:fps={fps},format=yuv420p"
     )
     with tempfile.TemporaryDirectory() as d:
@@ -374,7 +465,7 @@ def image_keyboard(key: str) -> InlineKeyboardMarkup:
         ]
     ]
     if AI_VIDEO:
-        rows.append([InlineKeyboardButton(text="🎬 AI video (pullik)", callback_data=f"v:{key}")])
+        rows.append([InlineKeyboardButton(text="🎬 AI video", callback_data=f"v:{key}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -389,9 +480,10 @@ async def serve_tmp(request: web.Request) -> web.Response:
     return web.Response(body=data, content_type=ctype)
 
 
-# ============================================================ GEMINI "REJISSYOR"
+# ============================================================ GEMINI: REJISSYOR + SUHBAT
+# 1) Rejissyor: faqat "rasmmi yoki suhbatmi" ni hal qiladi (qisqa, arzon model).
 ROUTER_SYSTEM = (
-    "Siz Telegram'dagi yordamchisiz. Foydalanuvchi xabarini tahlil qilib, FAQAT JSON qaytaring.\n"
+    "Siz Telegram'dagi yordamchining 'rejissyori'siz. Foydalanuvchi xabarini tahlil qilib, FAQAT JSON qaytaring.\n"
     "- Agar foydalanuvchi rasm chizish/yaratishni so'rasa (yoki oldingi rasmni o'zgartirishni so'rasa): action='image'. "
     "prompt_en — rasm uchun INGLIZCHA prompt. FLUX modeli tabiiy gaplarni yaxshi tushunadi, shuning uchun "
     "teglar ro'yxati emas, 2-4 ta aniq jumla yozing (jami 40-90 so'z): bitta asosiy subyekt va uning aniq tafsilotlari "
@@ -404,9 +496,23 @@ ROUTER_SYSTEM = (
     "reply — 1 qisqa jumla foydalanuvchi tilida.\n"
     "- Agar to'g'ridan-to'g'ri video so'rasa: action='image' qiling (avval rasm yaratiladi, keyin foydalanuvchi "
     "animatsiya qiladi) va reply'da shuni qisqa ayting.\n"
-    "- Boshqa hamma holatda: action='chat', reply — foydalanuvchi qaysi tilda yozsa, shu tilda aniq va qisqa javob "
-    "(Markdown belgilarini kam ishlating).\n"
+    "- Boshqa hamma holatda (savol, suhbat, tushuntirish, tarjima, kod va h.k.): action='chat', reply'ni BO'SH qoldiring. "
+    "Javobni boshqa model yozadi.\n"
     "Zararli, zo'ravon yoki noqonuniy rasm so'ralsa: action='chat' va reply'da muloyim rad javobi."
+)
+
+# 2) Suhbat: to'liq, kuchli javob (+ ixtiyoriy Google Search).
+CHAT_SYSTEM = (
+    "Siz aqlli, bilimdon va foydali yordamchisiz. Foydalanuvchi qaysi tilda yozsa, shu tilda javob bering. "
+    "Savolga to'liq, aniq va tushunarli javob bering; murakkab mavzuda bosqichma-bosqich tushuntiring, "
+    "kerak bo'lsa misollar va kod keltiring. Javob oddiy savolda qisqa, murakkab savolda batafsil bo'lsin. "
+    "Yangi yoki o'zgaruvchan ma'lumot (yangiliklar, narxlar, sana, ob-havo, so'nggi versiyalar) kerak bo'lsa, "
+    "internetdan qidiring. Javobingiz Telegram'da oddiy matn sifatida ko'rinadi, shuning uchun Markdown belgilarini "
+    "(**, ##, `) ishlatmang; ro'yxat kerak bo'lsa, '-' yoki raqamlardan foydalaning."
+)
+PLAIN_SYSTEM = (
+    "Foydalanuvchi qaysi tilda yozsa, shu tilda aniq va tushunarli javob bering; kerak bo'lsa batafsil tushuntiring. "
+    "Javob Telegram'da oddiy matn bo'lib ko'rinadi: Markdown belgilarini (**, ##, `) ishlatmang."
 )
 
 
@@ -432,8 +538,8 @@ def remember(chat_id: int, user_text: str, model_text: str):
 
 async def make_plan(chat_id: int, text: str) -> Plan:
     contents = HISTORY.get(chat_id, []) + [text_content("user", text)]
-    resp = await client.aio.models.generate_content(
-        model=MODEL,
+    resp = await gen(
+        ROUTER_MODELS,
         contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=ROUTER_SYSTEM,
@@ -446,7 +552,7 @@ async def make_plan(chat_id: int, text: str) -> Plan:
         data = json.loads(raw)
         plan = Plan(**{k: v for k, v in data.items() if k in Plan.model_fields})
     except Exception:
-        plan = Plan(action="chat", reply=raw.strip() or "(Javob bo'sh keldi.)")
+        plan = Plan(action="chat")  # JSON buzilgan: oddiy suhbat sifatida javob beriladi
     if plan.action not in ("chat", "image"):
         plan.action = "image" if plan.prompt_en else "chat"
     if plan.style not in STYLES:
@@ -456,11 +562,34 @@ async def make_plan(chat_id: int, text: str) -> Plan:
     return plan
 
 
+async def chat_reply(chat_id: int, text: str) -> str:
+    """Asosiy suhbat javobi: kuchli model + Google Search (bo'lsa)."""
+    contents = HISTORY.get(chat_id, []) + [text_content("user", text)]
+    plain_cfg = types.GenerateContentConfig(system_instruction=CHAT_SYSTEM)
+    if ENABLE_SEARCH:
+        try:
+            resp = await gen(
+                MODELS,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=CHAT_SYSTEM,
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                ),
+            )
+            out = (resp.text or "").strip()
+            if out:
+                return out
+        except Exception:
+            logging.exception("Qidiruv bilan javob olinmadi, qidiruvsiz urinaman")
+    resp = await gen(MODELS, contents=contents, config=plain_cfg)
+    return (resp.text or "").strip() or "(Javob bo'sh keldi.)"
+
+
 async def motion_prompt(image_prompt: str) -> str:
     """Rasmni jonlantirish uchun qisqa 'harakat' prompti (Gemini yozadi)."""
     try:
-        resp = await client.aio.models.generate_content(
-            model=MODEL,
+        resp = await gen(
+            ROUTER_MODELS,
             contents=(
                 "Write one short English video prompt (max 40 words) to animate this still image: "
                 "subtle camera movement and natural motion of the elements, no scene change. "
@@ -474,14 +603,12 @@ async def motion_prompt(image_prompt: str) -> str:
 
 
 async def ask_gemini_plain(chat_id: int, parts: list, user_text: str) -> str:
-    """Foydalanuvchi rasm yuborganda (rasmni tushuntirish)."""
+    """Foydalanuvchi rasm/video/havola yuborganda (tushuntirish)."""
     contents = HISTORY.get(chat_id, []) + [types.Content(role="user", parts=parts)]
-    resp = await client.aio.models.generate_content(
-        model=MODEL,
+    resp = await gen(
+        MODELS,
         contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction="Foydalanuvchi tilida aniq va qisqa javob bering."
-        ),
+        config=types.GenerateContentConfig(system_instruction=PLAIN_SYSTEM),
     )
     text = (resp.text or "").strip() or "(Javob bo'sh keldi.)"
     remember(chat_id, user_text, text)
@@ -546,7 +673,8 @@ async def handle_text(m: Message, text: str):
                 + "\n".join(errors[-4:])
             )
     else:
-        reply = plan.reply or "(Javob bo'sh keldi.)"
+        # Rejissyor rad javobi bergan bo'lsa (zararli so'rov), shuni ko'rsatamiz; aks holda kuchli suhbat modeli javob beradi
+        reply = plan.reply.strip() or await chat_reply(m.chat.id, text)
         await reply_long(m, reply)
         remember(m.chat.id, text, reply)
 
@@ -556,6 +684,7 @@ async def start(m: Message):
     if await guard(m):
         await m.answer(
             "Salom! Savol yozing yoki rasm so'rang (masalan: «tunda yomg'irli Toshkent, kinematik»).\n"
+            "Yangi ma'lumot kerak bo'lsa, internetdan o'zim qidiraman.\n"
             "Rasm yaratilgach, yoqsa «🎞 Animatsiya» tugmasini bosing (tekin, kamera harakati).\n"
             "Rasmni o'zgartirish uchun shunchaki yozing: «yorqinroq qil», «kechga o'zgartir».\n\n"
             "/img <tavsif> — rasm yaratish\n/limits — generatorlar holati\n"
@@ -580,7 +709,14 @@ async def limits(m: Message):
     if await guard(m):
         lines = ["Rasm generatorlari:"] + [f"• {p.name}: {p.status()}" for p in PROVIDERS]
         lines += ["", "Video generatorlari:"] + [f"• {p.name}: {p.status()}" for p in VIDEO_PROVIDERS]
-        lines += ["", f"Video modellar: {', '.join(VIDEO_MODELS)} ({VIDEO_SECONDS} s)", f"Ochiq manzil: {'bor' if PUBLIC_BASE else 'YO`Q (PUBLIC_URL kerak)'}"]
+        lines += [
+            "",
+            f"Gemini (suhbat): {', '.join(MODELS)}",
+            f"Gemini (rejissyor): {', '.join(ROUTER_MODELS)}",
+            f"Internet qidiruvi: {'yoqilgan' if ENABLE_SEARCH else 'o`chiq'}",
+            f"Video modellar: {', '.join(VIDEO_MODELS)} ({VIDEO_SECONDS} s)",
+            f"Ochiq manzil: {'bor' if PUBLIC_BASE else 'YO`Q (PUBLIC_URL kerak)'}",
+        ]
         await m.answer("\n".join(lines))
 
 
@@ -630,7 +766,7 @@ async def img_cmd(m: Message, command: CommandObject):
         await handle_text(m, f"Rasm yarating: {command.args}")
     except Exception as e:
         logging.exception("Rasm xatosi")
-        await m.answer(f"❌ Xato: {str(e)[:300]}")
+        await m.answer(f"❌ Xato: {err_text(e)}")
 
 
 @dp.callback_query(F.data.startswith("r:"))
@@ -741,7 +877,7 @@ async def on_photo(m: Message):
         await reply_long(m, await ask_gemini_plain(m.chat.id, parts, f"[rasm] {question}"))
     except Exception as e:
         logging.exception("Rasm tahlili xatosi")
-        await m.answer(f"❌ Xato: {str(e)[:300]}")
+        await m.answer(f"❌ Xato: {err_text(e)}")
 
 
 AUDIO_MIME = {
@@ -752,8 +888,8 @@ AUDIO_MIME = {
 
 async def transcribe(data: bytes, mime: str) -> str:
     """Gemini ovozni matnga aylantiradi (asl tilida)."""
-    resp = await client.aio.models.generate_content(
-        model=MODEL,
+    resp = await gen(
+        MODELS,
         contents=[
             types.Content(
                 role="user",
@@ -789,7 +925,7 @@ async def handle_audio(m: Message, file_id: str, mime: str, duration: int | None
         await handle_text(m, text)  # matn kabi: javob yoki rasm yaratish
     except Exception as e:
         logging.exception("Ovoz xatosi")
-        await m.answer(f"❌ Ovozni o'qib bo'lmadi: {str(e)[:300]}")
+        await m.answer(f"❌ Ovozni o'qib bo'lmadi: {err_text(e)}")
 
 
 @dp.message(F.voice)
@@ -830,7 +966,7 @@ async def handle_video_file(m: Message, file_id: str, mime: str, duration: int |
         await reply_long(m, await ask_gemini_plain(m.chat.id, parts, f"[video] {question}"))
     except Exception as e:
         logging.exception("Video tahlili xatosi")
-        await m.answer(f"❌ Videoni o'qib bo'lmadi: {str(e)[:300]}")
+        await m.answer(f"❌ Videoni o'qib bo'lmadi: {err_text(e)}")
 
 
 async def handle_youtube(m: Message, url: str, question: str):
@@ -844,7 +980,7 @@ async def handle_youtube(m: Message, url: str, question: str):
         logging.exception("YouTube tahlili xatosi")
         await m.answer(
             "❌ YouTube videoni o'qib bo'lmadi (video yopiq, juda uzun yoki limit tugagan bo'lishi mumkin).\n\n"
-            f"{str(e)[:300]}"
+            f"{err_text(e)}"
         )
 
 
@@ -866,7 +1002,7 @@ async def on_text(m: Message):
         await handle_text(m, m.text)
     except Exception as e:
         logging.exception("Gemini xatosi")
-        await m.answer(f"❌ Xato: {str(e)[:300]}")
+        await m.answer(f"❌ Xato: {err_text(e)}")
 
 
 async def start_web():
