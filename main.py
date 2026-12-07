@@ -239,8 +239,8 @@ async def pollinations_video(image_url: str, prompt: str, aspect: str) -> bytes:
                     raise ProviderError("429 (limit)", 900)
                 if r.status == 200 and is_mp4(data):
                     return data
-                snippet = data[:160].decode("utf-8", "ignore").replace("\n", " ")
-                errors.append(f"{model}: HTTP {r.status} {snippet[:110]}")
+                snippet = data[:600].decode("utf-8", "ignore").replace("\n", " ")
+                errors.append(f"{model}: HTTP {r.status} {snippet[:420]}")
                 if r.status in (401, 403):
                     break  # kalit muammosi: boshqa model yordam bermaydi
     raise ProviderError(" | ".join(errors) or "javob kelmadi", 1800)
@@ -500,6 +500,27 @@ async def limits(m: Message):
         await m.answer("\n".join(lines))
 
 
+def fmt_models(raw: str) -> str:
+    """Pollinations model ro'yxatini o'qilishi oson ko'rinishga keltiradi (tuzilma noaniq bo'lsa, xomini beradi)."""
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return raw[:3000]
+    items = data if isinstance(data, list) else (data.get("data") or data.get("models") or []) if isinstance(data, dict) else []
+    lines = []
+    for it in items:
+        if isinstance(it, str):
+            lines.append(f"• {it}")
+        elif isinstance(it, dict):
+            name = it.get("name") or it.get("id") or it.get("model") or "?"
+            extra = [
+                f"{k}={v}" for k, v in it.items()
+                if any(w in k.lower() for w in ("paid", "price", "pricing", "cost", "tier", "alias"))
+            ]
+            lines.append(f"• {name}" + (f"  [{'; '.join(str(e) for e in extra)[:140]}]" if extra else ""))
+    return "\n".join(lines)[:3500] or raw[:3000]
+
+
 @dp.message(Command("vmodels"))
 async def vmodels(m: Message):
     if not await guard(m):
@@ -507,8 +528,9 @@ async def vmodels(m: Message):
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
             async with s.get("https://gen.pollinations.ai/video/models") as r:
-                text = (await r.text())[:1800]
-        await m.answer(f"Pollinations video modellari (HTTP {r.status}):\n\n{text}")
+                raw = await r.text()
+                status = r.status
+        await m.answer(f"Pollinations video modellari (HTTP {status}):\n\n{fmt_models(raw)}")
     except Exception as e:
         await m.answer(f"❌ Xato: {str(e)[:300]}")
 
